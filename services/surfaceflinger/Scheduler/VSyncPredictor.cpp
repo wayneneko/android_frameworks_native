@@ -95,16 +95,23 @@ bool VSyncPredictor::validate(nsecs_t timestamp) const {
         return true;
     }
 
+    const auto modelSlope = getVSyncPredictionModelLocked().slope;
+    const auto period = (!mDisplayModePtr->getVrrConfig() && modelSlope > 0)
+            ? modelSlope
+            : idealPeriod();
+    if (CC_UNLIKELY(period <= 0)) {
+        return true;
+    }
+
     const auto aValidTimestamp = mTimestamps[mLastTimestampIndex];
-    const auto percent =
-            (timestamp - aValidTimestamp) % idealPeriod() * kMaxPercent / idealPeriod();
+    const auto percent = (timestamp - aValidTimestamp) % period * kMaxPercent / period;
     if (percent >= kOutlierTolerancePercent &&
         percent <= (kMaxPercent - kOutlierTolerancePercent)) {
         SFTRACE_FORMAT_INSTANT("timestamp not aligned with model. aValidTimestamp %.2fms ago"
-                               ", timestamp %.2fms ago, idealPeriod=%.2 percent=%d",
+                               ", timestamp %.2fms ago, period=%.2fms percent=%" PRId64,
                                (mClock->now() - aValidTimestamp) / 1e6f,
                                (mClock->now() - timestamp) / 1e6f,
-                               idealPeriod() / 1e6f, percent);
+                               period / 1e6f, static_cast<int64_t>(percent));
         return false;
     }
 
@@ -119,7 +126,7 @@ bool VSyncPredictor::validate(nsecs_t timestamp) const {
                 }
                 return diffA < diffB;
             });
-    const auto distancePercent = std::abs(*iter - timestamp) * kMaxPercent / idealPeriod();
+    const auto distancePercent = std::abs(*iter - timestamp) * kMaxPercent / period;
     if (distancePercent < kOutlierTolerancePercent) {
         // duplicate timestamp
         SFTRACE_FORMAT_INSTANT("duplicate timestamp");
@@ -187,11 +194,15 @@ bool VSyncPredictor::addVsyncTimestamp(nsecs_t timestamp) {
     mOldestVsync = oldestTs;
     const auto minNumSamples = getMinSamplesRequiredForPrediction();
     if (numSamples < minNumSamples || numSamples == 1) {
-        // In one sample prediction mode (minNumSamples == 1), we can't run regression with
-        // only one sample. Instead, we anchor the model to the latest pulse (mOldestVsync)
-        // and trust that the hardware is running at the ideal period. Setting intercept to 0
-        // makes the next prediction exactly: last_pulse + ideal_period.
-        mRateMap[idealPeriod()] = {idealPeriod(), 0};
+        // Before regression has enough recent samples (or in one-sample prediction mode where
+        // minNumSamples == 1), anchor phase to mOldestVsync (intercept = 0) while preserving
+        // any previously validated slope for this mode so idle gaps (> kPredictorThreshold)
+        // do not cause a temporary period/phase jump back to idealPeriod().
+        const auto it = mRateMap.find(idealPeriod());
+        const auto currentSlope = (it != mRateMap.end() && it->second.slope > 0)
+                ? it->second.slope
+                : idealPeriod();
+        mRateMap[idealPeriod()] = {currentSlope, 0};
         return true;
     }
 
@@ -289,9 +300,9 @@ nsecs_t VSyncPredictor::snapToVsync(nsecs_t timePoint) const {
     if (mTimestamps.empty()) {
         traceInt64("VSP-mode", 1);
         auto const knownTimestamp = mKnownTimestamp ? *mKnownTimestamp : timePoint;
+        auto const period = slope > 0 ? slope : idealPeriod();
         if (FlagManager::getInstance().get_display_known_vsync_sample_enabled()) {
             auto const timeDifference = timePoint - knownTimestamp;
-            auto const period = idealPeriod();
 
             // Calculate the number of full periods from knownTimestamp to the VSync just before or
             // at timePoint.
@@ -303,10 +314,10 @@ nsecs_t VSyncPredictor::snapToVsync(nsecs_t timePoint) const {
             // The ordinal for the next VSync is numPeriods + 1.
             auto const numPeriodsOut = numPeriods + 1;
 
-            return knownTimestamp + numPeriodsOut * idealPeriod();
+            return knownTimestamp + numPeriodsOut * period;
         } else {
-            auto const numPeriodsOut = ((timePoint - knownTimestamp) / idealPeriod()) + 1;
-            return knownTimestamp + numPeriodsOut * idealPeriod();
+            auto const numPeriodsOut = ((timePoint - knownTimestamp) / period) + 1;
+            return knownTimestamp + numPeriodsOut * period;
         }
     }
 
@@ -533,7 +544,9 @@ void VSyncPredictor::setDisplayModePtr(ftl::NonNull<DisplayModePtr> modePtr) {
         mRateMap.erase(mRateMap.begin());
     }
 
-    if (mRateMap.find(idealPeriod()) == mRateMap.end()) {
+    if (const auto it = mRateMap.find(idealPeriod()); it != mRateMap.end()) {
+        it->second.intercept = 0;
+    } else {
         mRateMap[idealPeriod()] = {idealPeriod(), 0};
     }
 
@@ -649,7 +662,8 @@ VSyncPredictor::Model VSyncPredictor::getVSyncPredictionModel() const {
 }
 
 VSyncPredictor::Model VSyncPredictor::getVSyncPredictionModelLocked() const {
-    return mRateMap.find(idealPeriod())->second;
+    const auto it = mRateMap.find(idealPeriod());
+    return it != mRateMap.end() ? it->second : Model{idealPeriod(), 0};
 }
 
 void VSyncPredictor::clearTimestamps(bool clearTimelines) {

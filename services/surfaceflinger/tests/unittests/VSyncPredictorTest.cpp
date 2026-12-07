@@ -1287,6 +1287,57 @@ TEST_F(VSyncPredictorTest, synchronizesWithSingleSample) {
     // Model still predicts based on the last valid sample
     EXPECT_THAT(vrrTracker.nextAnticipatedVSyncTimeFrom(timestamp), Eq(timestamp + kPeriod));
 }
+
+TEST_F(VSyncPredictorTest, preservesLearnedSlopeAcrossIdleThreshold) {
+    constexpr nsecs_t kIdealPeriod = 16'666'667; // 60.00 Hz nominal
+    constexpr nsecs_t kRealPeriod = 16'949'153;  // ~59.00 Hz hardware oscillator
+    constexpr uint32_t kTolerancePercent = 20;
+    VSyncPredictor fixedTracker{std::make_unique<ClockWrapper>(mClock), displayMode(kIdealPeriod),
+                                /*historySize*/ 20, kMinimumSamplesForPrediction,
+                                kTolerancePercent};
+
+    nsecs_t timestamp = 1'000'000'000;
+    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
+        timestamp += kRealPeriod;
+        EXPECT_TRUE(fixedTracker.addVsyncTimestamp(timestamp));
+    }
+    EXPECT_THAT(fixedTracker.getVSyncPredictionModel().slope,
+                IsCloseTo(kRealPeriod, mMaxRoundingError));
+
+    // Pause longer than kPredictorThreshold (200 ms) so numSamples drops to 1.
+    timestamp += 30 * kRealPeriod;
+    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
+        EXPECT_TRUE(fixedTracker.addVsyncTimestamp(timestamp));
+        EXPECT_THAT(fixedTracker.currentPeriod(), IsCloseTo(kRealPeriod, mMaxRoundingError));
+        EXPECT_THAT(fixedTracker.nextAnticipatedVSyncTimeFrom(timestamp + 1'000),
+                    IsCloseTo(timestamp + kRealPeriod, mMaxRoundingError));
+        timestamp += kRealPeriod;
+    }
+
+    fixedTracker.resetModel();
+    EXPECT_EQ(fixedTracker.currentPeriod(), kIdealPeriod);
+}
+
+TEST_F(VSyncPredictorTest, validatesMultiPeriodGapAgainstLearnedSlope) {
+    constexpr nsecs_t kIdealPeriod = 16'666'667; // 60.00 Hz nominal
+    constexpr nsecs_t kRealPeriod = 16'949'153;  // ~59.00 Hz hardware oscillator
+    constexpr uint32_t kTolerancePercent = 20;
+    VSyncPredictor fixedTracker{std::make_unique<ClockWrapper>(mClock), displayMode(kIdealPeriod),
+                                /*historySize*/ 20, kMinimumSamplesForPrediction,
+                                kTolerancePercent};
+
+    nsecs_t timestamp = 1'000'000'000;
+    for (size_t i = 0; i < kMinimumSamplesForPrediction; ++i) {
+        timestamp += kRealPeriod;
+        EXPECT_TRUE(fixedTracker.addVsyncTimestamp(timestamp));
+    }
+
+    // 11 real periods (~186.44 ms < 200 ms threshold) plus +300 us fence jitter:
+    // modulo kIdealPeriod this would exceed 20% (3.41 ms / 16.67 ms = 20.4%),
+    // whereas modulo the learned slope it is 300 us / 16.95 ms = 1.7% (< 20%).
+    timestamp += 11 * kRealPeriod + 300'000;
+    EXPECT_TRUE(fixedTracker.addVsyncTimestamp(timestamp));
+}
 } // namespace android::scheduler
 
 // TODO(b/129481165): remove the #pragma below and fix conversion issues
